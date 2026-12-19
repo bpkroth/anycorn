@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 import anyio
 import anyio.abc
 import anyio.from_thread
+import anyio.lowlevel
 import anyio.streams.memory
 import anyio.to_thread
 
@@ -116,7 +117,13 @@ class TaskGroup:
         async def put(message: ASGIReceiveEvent) -> None:
             # The app has finished if the channel is closed, so it will read no more messages
             with suppress(anyio.BrokenResourceError, anyio.ClosedResourceError):
-                await app_send_channel.send(message)
+                # A buffered event needs no handoff, but a cancelled producer
+                # must not enqueue it. A full queue still applies backpressure.
+                await anyio.lowlevel.checkpoint_if_cancelled()
+                try:
+                    app_send_channel.send_nowait(message)
+                except anyio.WouldBlock:
+                    await app_send_channel.send(message)
 
         return put
 
