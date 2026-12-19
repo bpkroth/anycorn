@@ -14,6 +14,7 @@ import wsproto.events
 
 from anycorn.app_wrappers import ASGIWrapper
 from anycorn.config import Config
+from anycorn.events import RawData
 from anycorn.tcp_server import TCPServer
 from anycorn.worker_context import WorkerContext
 
@@ -152,3 +153,27 @@ async def test_unix_socket_scope(
             await server.run()
 
     assert addresses == [(protocol, (path, None), None)]
+
+
+@pytest.mark.anyio
+async def test_empty_write() -> None:
+    """An empty event bypasses the send lock and leaves the next write intact."""
+    client, stream = memory_socket_stream_pair()
+    server = TCPServer(ASGIWrapper(sanity_framework), Config(), WorkerContext(None), {}, stream)
+    async with client, stream:
+        async with server.send_lock:
+            await server.protocol_send(RawData(data=b""))
+        await server.protocol_send(RawData(data=b"data"))
+        assert await client.receive_some() == b"data"
+
+
+@pytest.mark.anyio
+async def test_cancelled_empty_write() -> None:
+    """Skipping an empty write must still deliver pending cancellation."""
+    client, stream = memory_socket_stream_pair()
+    server = TCPServer(ASGIWrapper(sanity_framework), Config(), WorkerContext(None), {}, stream)
+    async with client, stream:
+        with anyio.CancelScope() as scope:
+            scope.cancel()
+            await server.protocol_send(RawData(data=b""))
+        assert scope.cancelled_caught
