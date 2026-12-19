@@ -28,9 +28,10 @@ pytestmark = pytest.mark.skipif(not have_sendfile, reason="os.sendfile unavailab
 HOST = "127.0.0.1"
 
 
-async def _serve_and_get(app: Any) -> httpx2.Response:  # noqa: ANN401
+async def _serve_and_get(app: Any, coalesce_max_bytes: int = 0) -> httpx2.Response:  # noqa: ANN401
     """Serve *app* with worker_serve on an OS-assigned port and GET once over TCP."""
     config = Config()
+    config.h11_coalesce_max_bytes = coalesce_max_bytes
     # Port 0 lets the OS pick a free port; worker_serve reports the actual bind URL back
     # through task_status, which avoids both a port race and the free_tcp_port fixture (it
     # allocates over IPv6, unavailable in some sandboxes).
@@ -108,7 +109,7 @@ async def test_zerocopysend_delivers_a_file_descriptor(tmp_path: Path) -> None:
                 }
             )
 
-        response = await _serve_and_get(app)
+        response = await _serve_and_get(app, len(window))
     finally:
         await file.aclose()
 

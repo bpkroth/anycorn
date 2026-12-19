@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, cast
 import h11
 
 from anycorn.events import Closed, Event, RawData, SendFile, Updated
+from anycorn.utils import suppress_body
 
 from .events import (
     Body,
@@ -147,6 +148,7 @@ class H11Protocol:
         """Initialize the H11 protocol handler."""
         self.app = app
         self.can_read = context.event_class()
+        self._pending_headers = b""
         self.client = client
         self.config = config
         self.connection: h11.Connection | H11WSConnection = h11.Connection(
@@ -176,6 +178,10 @@ class H11Protocol:
 
     async def stream_send(self, event: StreamEvent) -> None:  # noqa: C901
         """Send a stream event back to the client."""
+        if self._pending_headers and not isinstance(event, Body):
+            # File bytes bypass h11.Data, so their headers must already be on the wire.
+            pending, self._pending_headers = self._pending_headers, b""
+            await self.send(RawData(data=pending))
         if isinstance(event, Response):
             if event.status_code >= 200:  # noqa: PLR2004
                 headers = list(chain(event.headers, self.config.response_headers("h11")))
@@ -341,6 +347,24 @@ class H11Protocol:
         self.keep_alive_requests += 1
         await self.context.mark_request()
 
+    def _can_coalesce(self, response: h11.Response) -> bool:
+        """Only hold headers for bounded HTTP/1.1 bodies with known lengths."""
+        if not isinstance(self.stream, HTTPStream):
+            return False
+        # h11 has validated and normalized the Content-Length field.
+        length = 0
+        for name, value in response.headers:
+            if name == b"transfer-encoding":
+                return False
+            if name == b"content-length":
+                length = int(value)
+        if not 0 < length <= self.config.h11_coalesce_max_bytes:
+            return False
+        scope = self.stream.scope
+        return scope["http_version"] == "1.1" and not suppress_body(
+            scope["method"], response.status_code
+        )
+
     async def _send_h11_event(self, event: H11SendableEvent) -> None:
         try:
             data = self.connection.send(event)
@@ -348,6 +372,15 @@ class H11Protocol:
             if self.connection.their_state != h11.ERROR:
                 raise
         else:
+            if (
+                self.config.h11_coalesce_max_bytes
+                and isinstance(event, h11.Response)
+                and self._can_coalesce(event)
+            ):
+                self._pending_headers = data
+                return
+            if self._pending_headers:
+                data, self._pending_headers = self._pending_headers + data, b""
             await self.send(RawData(data=data))
 
     async def _send_error_response(self, status_code: int) -> None:

@@ -262,9 +262,14 @@ class HTTPStream:
                 )
             )
         elif message["type"] == "http.response.body" and self.state == ASGIHTTPState.RESPONSE:
-            if (
-                not suppress_body(self.scope["method"], int(self.response["status"]))
-                and message.get("body", b"") != b""
+            if not suppress_body(self.scope["method"], int(self.response["status"])) and (
+                message.get("body", b"")
+                # Even an empty first chunk must flush deferred response headers.
+                or (
+                    self.config.h11_coalesce_max_bytes
+                    and self.scope["http_version"] == "1.1"
+                    and message.get("more_body", False)
+                )
             ):
                 await self.send(
                     Body(stream_id=self.stream_id, data=bytes(message.get("body", b"")))

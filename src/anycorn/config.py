@@ -123,6 +123,9 @@ class Config:
     graceful_timeout: float = 3 * SECONDS
     read_timeout: int | None = None
     group: int | None = None
+    # A positive limit allows HTTP/1.1 response headers to wait for the first body
+    # event on small, fixed-length responses. Zero preserves immediate delivery.
+    h11_coalesce_max_bytes = 0
     h11_max_incomplete_size = 16 * 1024 * BYTES
     h11_pass_raw_headers = False
     h2_max_concurrent_streams = 100

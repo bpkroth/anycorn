@@ -26,3 +26,9 @@ Only successful rounds are printed.
 This is a closed-loop HTTP overhead measurement.
 The client can limit throughput at high concurrency, and sampling uses memory proportional to completed requests per window.
 It excludes TLS, application storage and external network latency.
+
+To compare HTTP/1.1 response coalescing, set `Config.h11_coalesce_max_bytes` on the server.
+The default of zero sends response headers as soon as the application starts the response.
+With a positive limit, a fixed-length response up to that many bytes can send its headers and first body chunk in a single write.
+The first body event flushes the headers even if the chunk is empty.
+Leave the setting at zero if clients rely on receiving headers before the application produces a body.
