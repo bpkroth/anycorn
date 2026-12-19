@@ -183,7 +183,10 @@ class TCPServer:
     async def _read_data(self) -> None:
         while True:
             try:
-                with anyio.fail_after(self.config.read_timeout or inf):
+                if self.config.read_timeout:
+                    with anyio.fail_after(self.config.read_timeout):
+                        data = await self.stream.receive(MAX_RECV)
+                else:
                     data = await self.stream.receive(MAX_RECV)
             except (  # noqa: PERF203
                 anyio.ClosedResourceError,

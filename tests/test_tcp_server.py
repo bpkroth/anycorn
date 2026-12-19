@@ -18,7 +18,13 @@ from anycorn.events import RawData
 from anycorn.tcp_server import TCPServer
 from anycorn.worker_context import WorkerContext
 
-from .helpers import SANITY_BODY, MemorySocketStream, memory_socket_stream_pair, sanity_framework
+from .helpers import (
+    SANITY_BODY,
+    MemorySocketStream,
+    memory_socket_stream_pair,
+    sanity_framework,
+    serve_in_memory,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -177,3 +183,15 @@ async def test_cancelled_empty_write() -> None:
             scope.cancel()
             await server.protocol_send(RawData(data=b""))
         assert scope.cancelled_caught
+
+
+@pytest.mark.anyio
+async def test_read_timeout_during_partial_request() -> None:
+    """A configured read timeout still closes a stalled request before keep-alive expires."""
+    config = Config()
+    config.read_timeout = 1
+    config.keep_alive_timeout = 60
+    async with serve_in_memory(sanity_framework, config) as client:
+        await client.send_all(b"GET /")
+        with anyio.fail_after(5):
+            assert await client.receive_some(1024) == b""
