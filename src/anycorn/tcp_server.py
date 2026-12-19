@@ -51,7 +51,9 @@ class TCPServer:
         self.config = config
         self.context = context
         self.protocol: ProtocolWrapper
-        self.send_lock = anyio.Lock()
+        # Socket writes already yield. Keep cancellation and contention checks
+        # without a second scheduling turn for every uncontended write.
+        self.send_lock = anyio.Lock(fast_acquire=True)
         self.state = state
         self.stream = stream
 
@@ -138,6 +140,8 @@ class TCPServer:
                     await self.protocol.handle(Closed())
         elif isinstance(event, SendFile):
             async with self.send_lock:
+                # A direct sendfile can finish without blocking on writability.
+                await anyio.lowlevel.cancel_shielded_checkpoint()
                 try:
                     with anyio.CancelScope(shield=True):
                         await self._transmit_file(event)

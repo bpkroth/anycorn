@@ -174,15 +174,18 @@ async def test_empty_write() -> None:
 
 
 @pytest.mark.anyio
-async def test_cancelled_empty_write() -> None:
-    """Skipping an empty write must still deliver pending cancellation."""
+@pytest.mark.parametrize("data", [b"", b"cancelled"])
+async def test_cancelled_write(data: bytes) -> None:
+    """A pending cancellation must be delivered before starting a write."""
     client, stream = memory_socket_stream_pair()
     server = TCPServer(ASGIWrapper(sanity_framework), Config(), WorkerContext(None), {}, stream)
     async with client, stream:
         with anyio.CancelScope() as scope:
             scope.cancel()
-            await server.protocol_send(RawData(data=b""))
+            await server.protocol_send(RawData(data=data))
         assert scope.cancelled_caught
+        await server.protocol_send(RawData(data=b"ok"))
+        assert await client.receive_some() == b"ok"
 
 
 @pytest.mark.anyio
@@ -195,3 +198,18 @@ async def test_read_timeout_during_partial_request() -> None:
         await client.send_all(b"GET /")
         with anyio.fail_after(5):
             assert await client.receive_some(1024) == b""
+
+
+@pytest.mark.anyio
+async def test_cancelled_waiting_writer() -> None:
+    """A cancelled waiter cannot write or prevent the next writer from making progress."""
+    client, stream = memory_socket_stream_pair()
+    server = TCPServer(ASGIWrapper(sanity_framework), Config(), WorkerContext(None), {}, stream)
+    with anyio.fail_after(5):
+        async with client, stream:
+            async with server.send_lock, anyio.create_task_group() as group:
+                group.start_soon(server.protocol_send, RawData(data=b"cancelled"))
+                await anyio.wait_all_tasks_blocked()
+                group.cancel_scope.cancel()
+            await server.protocol_send(RawData(data=b"ok"))
+            assert await client.receive_some() == b"ok"
