@@ -60,3 +60,34 @@ async def test_app_queue_backpressure_and_cancellation(http_scope: HTTPScope) ->
 
     assert sent.is_set()
     assert received == [request, {"type": "http.disconnect"}]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("capacity", [0, 1])
+async def test_app_exit_releases_blocked_producer(http_scope: HTTPScope, capacity: int) -> None:
+    """A zero or full queue blocks until the app exits, even if it never reads."""
+    config = Config()
+    config.max_app_queue_size = capacity
+    release = anyio.Event()
+    sent = anyio.Event()
+
+    async def app(_scope: Scope, _receive: ASGIReceiveCallable, _send: ASGISendCallable) -> None:
+        await release.wait()
+
+    async def send(_message: ASGISendEvent | None) -> None:
+        pass
+
+    async def produce() -> None:
+        for _ in range(capacity + 1):
+            await put({"type": "http.request", "body": b"data", "more_body": True})
+        sent.set()
+
+    with anyio.fail_after(5):
+        async with TaskGroup() as group:
+            put = await group.spawn_app(ASGIWrapper(app), config, http_scope, send)
+            group.spawn(produce)
+            await anyio.wait_all_tasks_blocked()
+            assert not sent.is_set()
+            release.set()
+            await sent.wait()
+            await put({"type": "http.disconnect"})

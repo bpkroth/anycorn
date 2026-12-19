@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sys
-from contextlib import suppress
+from contextlib import closing, suppress
 from typing import TYPE_CHECKING, Any
 
 import anyio
@@ -13,7 +13,7 @@ import anyio.lowlevel
 import anyio.streams.memory
 import anyio.to_thread
 
-from .typing import AppWrapper, ASGIReceiveCallable, ASGIReceiveEvent, ASGISendEvent, Scope
+from .typing import AppWrapper, ASGIReceiveEvent, ASGISendEvent, Scope
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -28,48 +28,88 @@ else:
     from typing_extensions import Self
 
 
-def _receive_without_leading_checkpoint(
-    channel: anyio.streams.memory.MemoryObjectReceiveStream[ASGIReceiveEvent],
-) -> ASGIReceiveCallable:
-    """Return a receive() that hands over an already-queued event without checkpointing.
+_Channels = tuple[
+    anyio.streams.memory.MemoryObjectSendStream[ASGIReceiveEvent],
+    anyio.streams.memory.MemoryObjectReceiveStream[ASGIReceiveEvent],
+]
 
-    anyio's ``MemoryObjectReceiveStream.receive`` checkpoints before returning even a
-    buffered event. Starlette's ``Request.is_disconnected`` polls receive() inside an
-    already-cancelled scope to pick up a queued ``http.disconnect`` without waiting;
-    the leading checkpoint is cancelled before the disconnect is returned, so the app
-    never learns the client has gone. Return a buffered event synchronously, and only
-    checkpoint - as a normal receive would - when there is nothing to hand over.
+
+class _AppQueue:
+    """Keep the first buffered event inline until a producer or consumer needs a stream.
+
+    A request with no body is often queued before its app starts. The first
+    receive can consume that event without a stream, and no task has waited
+    yet. Once either side might wait, AnyIO owns all subsequent delivery.
     """
 
-    async def receive() -> ASGIReceiveEvent:
-        try:
-            return channel.receive_nowait()
-        except anyio.WouldBlock:
-            # channel.receive() checkpoints itself before waiting, so nothing extra is
-            # needed here - the point is only to skip that checkpoint when an event is
-            # already queued, which the receive_nowait above does.
-            return await channel.receive()
+    def __init__(self, capacity: int) -> None:
+        self._capacity = capacity
+        self._closed = False
+        self._pending: ASGIReceiveEvent | None = None
+        self._streams: _Channels | None = None
+        # Zero capacity requires a rendezvous even for the first event.
+        if not isinstance(capacity, int) or capacity <= 0:
+            self._channels()
 
-    return receive
+    def _channels(self) -> _Channels:
+        """Switch once, transferring the pending event inside the configured bound."""
+        if self._streams is None:
+            self._streams = anyio.create_memory_object_stream[ASGIReceiveEvent](self._capacity)
+            if self._pending is not None:
+                self._streams[0].send_nowait(self._pending)
+                self._pending = None
+        return self._streams
+
+    async def put(self, message: ASGIReceiveEvent) -> None:
+        """Deliver without waiting when possible, honoring cancellation and backpressure."""
+        await anyio.lowlevel.checkpoint_if_cancelled()
+        if self._closed:
+            return
+        if self._streams is None and self._pending is None:
+            self._pending = message
+            return
+        sender, _ = self._channels()
+        with suppress(anyio.BrokenResourceError, anyio.ClosedResourceError):
+            try:
+                sender.send_nowait(message)
+            except anyio.WouldBlock:
+                await sender.send(message)
+
+    async def receive(self) -> ASGIReceiveEvent:
+        """Starlette polls for a buffered disconnect from an already cancelled scope."""
+        if self._closed:
+            raise anyio.ClosedResourceError
+        if self._pending is not None:
+            message, self._pending = self._pending, None
+            return message
+        _, receiver = self._channels()
+        try:
+            return receiver.receive_nowait()
+        except anyio.WouldBlock:
+            return await receiver.receive()
+
+    def close(self) -> None:
+        """Release any blocked sender when the app exits."""
+        self._closed = True
+        self._pending = None
+        if self._streams is not None:
+            sender, receiver = self._streams
+            receiver.close()
+            sender.close()
 
 
 async def _handle(  # noqa: PLR0913
     app: AppWrapper,
     config: Config,
     scope: Scope,
-    channels: tuple[
-        anyio.streams.memory.MemoryObjectSendStream[ASGIReceiveEvent],
-        anyio.streams.memory.MemoryObjectReceiveStream[ASGIReceiveEvent],
-    ],
+    queue: _AppQueue,
     send: Callable[[ASGISendEvent | None], Awaitable[None]],
     sync_spawn: Callable,
     call_soon: Callable,
 ) -> None:
-    app_send_channel, app_receive_channel = channels
     try:
-        async with app_send_channel, app_receive_channel:
-            receive = _receive_without_leading_checkpoint(app_receive_channel)
-            await app(scope, receive, send, sync_spawn, call_soon)
+        with closing(queue):
+            await app(scope, queue.receive, send, sync_spawn, call_soon)
     except anyio.get_cancelled_exc_class():
         raise
     except BaseExceptionGroup as error:
@@ -99,33 +139,20 @@ class TaskGroup:
         send: Callable[[ASGISendEvent | None], Awaitable[None]],
     ) -> Callable[[ASGIReceiveEvent], Awaitable[None]]:
         """Spawn an ASGI app task and return a callable to send receive events to it."""
-        app_send_channel, app_receive_channel = anyio.create_memory_object_stream[ASGIReceiveEvent](
-            config.max_app_queue_size
-        )
+        queue = _AppQueue(config.max_app_queue_size)
         assert self._task_group is not None
         self._task_group.start_soon(
             _handle,
             app,
             config,
             scope,
-            (app_send_channel, app_receive_channel),
+            queue,
             send,
             anyio.to_thread.run_sync,
             anyio.from_thread.run,
         )
 
-        async def put(message: ASGIReceiveEvent) -> None:
-            # The app has finished if the channel is closed, so it will read no more messages
-            with suppress(anyio.BrokenResourceError, anyio.ClosedResourceError):
-                # A buffered event needs no handoff, but a cancelled producer
-                # must not enqueue it. A full queue still applies backpressure.
-                await anyio.lowlevel.checkpoint_if_cancelled()
-                try:
-                    app_send_channel.send_nowait(message)
-                except anyio.WouldBlock:
-                    await app_send_channel.send(message)
-
-        return put
+        return queue.put
 
     def spawn(self, func: Callable, *args: Any) -> None:  # noqa: ANN401
         """Spawn an arbitrary coroutine function in the task group."""
