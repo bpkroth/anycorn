@@ -352,17 +352,22 @@ class H11Protocol:
         )
 
     async def _send_h11_event(self, event: H11SendableEvent) -> None:
+        coalesce = (
+            self.config.h11_coalesce_max_bytes > 0
+            and isinstance(event, h11.Response)
+            and self._can_coalesce(event)
+        )
+        if coalesce:
+            # The removed write let concurrent uploads run. Yield before advancing h11
+            # so cancellation cannot leave it expecting a body for an unsent response.
+            await self.context.sleep(0)
         try:
             data = self.connection.send(event)
         except h11.LocalProtocolError:
             if self.connection.their_state != h11.ERROR:
                 raise
         else:
-            if (
-                self.config.h11_coalesce_max_bytes
-                and isinstance(event, h11.Response)
-                and self._can_coalesce(event)
-            ):
+            if coalesce:
                 self._pending_headers = data
                 return
             if self._pending_headers:
