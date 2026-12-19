@@ -268,7 +268,6 @@ class H11Protocol:
             else:
                 if isinstance(event, h11.Request):
                     await self.send(Updated(idle=False))
-                    await self._check_protocol(event)
                     await self._create_stream(event)
                 elif event is h11.PAUSED:
                     await self.can_read.clear()
@@ -288,21 +287,10 @@ class H11Protocol:
                     await self.stream.handle(event)
 
     async def _create_stream(self, request: h11.Request) -> None:
-        upgrade_value = ""
-        connection_value = ""
-        for name, value in request.headers:
-            sanitised_name = name.decode("latin1").strip().lower()
-            if sanitised_name == "upgrade":
-                upgrade_value = value.decode("latin1").strip()
-            elif sanitised_name == "connection":
-                connection_value = value.decode("latin1").strip()
-
-        connection_tokens = connection_value.lower().split(",")
-        if (
-            any(token.strip() == "upgrade" for token in connection_tokens)
-            and upgrade_value.lower() == "websocket"
-            and request.method.decode("ascii").upper() == "GET"
-        ):
+        # h11 supplies lower-case byte names. Reuse this list for upgrade checks
+        # and the ASGI scope unless the app explicitly requests original casing.
+        headers = list(request.headers)
+        if await self._check_protocol(request, headers):
             self.stream = WSStream(
                 self.app,
                 self.config,
@@ -331,8 +319,6 @@ class H11Protocol:
 
         if self.config.h11_pass_raw_headers:
             headers = request.headers.raw_items()
-        else:
-            headers = list(request.headers)
 
         await self.stream.handle(
             Request(
@@ -423,22 +409,25 @@ class H11Protocol:
             await self.stream.handle(StreamClosed(stream_id=STREAM_ID))
             self.stream = None
 
-    async def _check_protocol(self, event: h11.Request) -> None:
+    async def _check_protocol(self, event: h11.Request, headers: list[tuple[bytes, bytes]]) -> bool:
+        """Signal an HTTP/2 upgrade or return whether to open a WebSocket stream."""
         upgrade_value = ""
+        connection_value = ""
         has_body = False
-        for name, value in event.headers:
-            sanitised_name = name.decode("latin1").strip().lower()
-            if sanitised_name == "upgrade":
-                upgrade_value = value.decode("latin1").strip()
-            elif sanitised_name in {"content-length", "transfer-encoding"}:
+        for name, value in headers:
+            if name == b"upgrade":
+                upgrade_value = value.decode("latin1").strip().lower()
+            elif name == b"connection":
+                connection_value = value.decode("latin1").strip().lower()
+            elif name in {b"content-length", b"transfer-encoding"}:
                 has_body = True
 
         # h2c Upgrade requests with a body are a pain as the body must
-        # be fully recieved in HTTP/1.1 before the upgrade response
+        # be fully received in HTTP/1.1 before the upgrade response
         # and HTTP/2 takes over, so Hypercorn ignores the upgrade and
         # responds in HTTP/1.1. Use a preflight OPTIONS request to
         # initiate the upgrade if really required (or just use h2).
-        if upgrade_value.lower() == "h2c" and not has_body:
+        if upgrade_value == "h2c" and not has_body:
             await self._send_h11_event(
                 h11.InformationalResponse(
                     status_code=101,
@@ -454,3 +443,9 @@ class H11Protocol:
             raise H2ProtocolAssumedError(
                 b"PRI * HTTP/2.0\r\n\r\n" + self.connection.trailing_data[0]
             )
+
+        return (
+            upgrade_value == "websocket"
+            and event.method.upper() == b"GET"
+            and any(token.strip() == "upgrade" for token in connection_value.split(","))
+        )

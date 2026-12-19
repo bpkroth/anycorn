@@ -596,3 +596,18 @@ async def test_protocol_does_not_recycle_once_terminated(protocol: H11Protocol) 
 
     assert call(Closed()) in protocol.send.call_args_list
     assert call(Updated(idle=True)) not in protocol.send.call_args_list
+
+
+@pytest.mark.anyio
+async def test_h2c_upgrade_with_body_stays_http1(protocol: H11Protocol) -> None:
+    """Preserving original header case must not bypass the h2c request-body check."""
+    protocol.config.h11_pass_raw_headers = True
+    await protocol.handle(
+        RawData(
+            data=(
+                b"POST / HTTP/1.1\r\nHost: anycorn\r\nUpgrade: h2c\r\nContent-Length: 4\r\n\r\nab"
+            )
+        )
+    )
+    assert isinstance(protocol.stream, AsyncMock)
+    protocol.stream.handle.assert_awaited_with(Body(stream_id=1, data=b"ab"))
