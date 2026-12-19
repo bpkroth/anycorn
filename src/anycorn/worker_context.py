@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from functools import wraps
 from typing import TYPE_CHECKING, ClassVar
 
 import anyio
-import anyio.abc
+import anyio.lowlevel
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -14,17 +13,11 @@ if TYPE_CHECKING:
     from .typing import Event, SingleTask, TaskGroup
 
 
-def _cancel_wrapper(func: Callable[[], Awaitable[None]]) -> Callable[[], Awaitable[None]]:
-    @wraps(func)
-    async def wrapper(
-        task_status: anyio.abc.TaskStatus[anyio.CancelScope] = anyio.TASK_STATUS_IGNORED,
-    ) -> None:
-        cancel_scope = anyio.CancelScope()
-        task_status.started(cancel_scope)
-        with cancel_scope:
-            await func()
-
-    return wrapper
+async def _run_task(scope: anyio.CancelScope, action: Callable[[], Awaitable[None]]) -> None:
+    with scope:
+        # The task may already have been stopped or replaced before its first turn.
+        await anyio.lowlevel.checkpoint_if_cancelled()
+        await action()
 
 
 class AnyioSingleTask:
@@ -35,19 +28,17 @@ class AnyioSingleTask:
         self._lock = anyio.Lock()
 
     async def restart(self, task_group: TaskGroup, action: Callable) -> None:
-        """Cancel any running task and start *action* as the new task.
+        """Schedule the replacement before cancelling the previous task.
 
-        The new task is started *before* the old one is cancelled, not after. The
-        QUIC connection timer reschedules itself - _handle_timer ends up calling
-        restart on the very SingleTask running it - and cancelling the old handle
-        first tears the running task down at restart's own `await`, before the
-        replacement is armed, so the timer would fire once and then stop. Starting
-        the replacement first means the reschedule survives the self-cancel, which
-        is what keeps QUIC retransmitting after a lost datagram.
+        A QUIC timer can restart itself, so its successor must be armed before
+        self-cancellation. Creating the scope here avoids waiting for the child
+        to start while holding the lock.
         """
         async with self._lock:
             previous = self._handle
-            self._handle = await task_group._task_group.start(_cancel_wrapper(action))  # type: ignore[attr-defined]  # noqa: SLF001
+            scope = anyio.CancelScope()
+            task_group.spawn(_run_task, scope, action)
+            self._handle = scope
             if previous is not None:
                 previous.cancel()
 
