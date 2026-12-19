@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import anyio
 import anyio.lowlevel
 import pytest
 
 from anycorn.task_group import TaskGroup
 from anycorn.worker_context import AnyioSingleTask
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 @pytest.mark.anyio
@@ -47,3 +52,38 @@ async def test_single_task_reschedules_itself_repeatedly() -> None:
         await single_task.stop()
 
     assert len(fires) == target
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("replace", [False, True])
+async def test_cancel_before_start(*, replace: bool) -> None:
+    """An action stopped or replaced before its first turn must never run."""
+    ready = anyio.Event()
+    calls = []
+
+    class DelayedTaskGroup(TaskGroup):
+        """Keep scheduled tasks queued until the caller releases them."""
+
+        def spawn(self, func: Callable, *args: object) -> None:
+            async def run() -> None:
+                await ready.wait()
+                await func(*args)
+
+            super().spawn(run)
+
+    async def first() -> None:
+        calls.append("first")
+
+    async def second() -> None:
+        calls.append("second")
+
+    single_task = AnyioSingleTask()
+    async with DelayedTaskGroup() as group:
+        await single_task.restart(group, first)
+        if replace:
+            await single_task.restart(group, second)
+        else:
+            await single_task.stop()
+        ready.set()
+
+    assert calls == (["second"] if replace else [])
