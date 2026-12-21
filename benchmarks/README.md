@@ -32,3 +32,14 @@ The default of zero sends response headers as soon as the application starts the
 With a positive limit, a fixed-length response up to that many bytes can send its headers and first body chunk in a single write.
 The first body event flushes the headers even if the chunk is empty.
 Leave the setting at zero if clients rely on receiving headers before the application produces a body.
+
+For streaming uploads, compare `Config.tcp_batch_reads` with both settings under mixed load.
+The default (`False`) requests up to 64 KiB per TCP read.
+Enabling it requests up to 256 KiB without waiting to fill the buffer.
+The server still delivers at most 64 KiB to the protocol at a time, checks for cancellation between pieces and waits on a full application queue.
+Up to 192 KiB of additional input can be held per connection while a piece is blocked.
+The read timeout covers each socket receive, as before.
+This applies to all protocols on the listener.
+It can reduce scheduler turns for large uploads on asyncio at the cost of more work between turns for other connections.
+Measure small request latency alongside upload throughput and p99, especially on Trio.
+The GET benchmark above does not exercise large reads.

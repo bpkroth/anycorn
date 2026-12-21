@@ -122,6 +122,8 @@ class Config:
     errorlog: logging.Logger | str | None = "-"
     graceful_timeout: float = 3 * SECONDS
     read_timeout: int | None = None
+    # Read up to four protocol chunks at once on upload-heavy connections.
+    tcp_batch_reads = False
     group: int | None = None
     # A positive limit allows HTTP/1.1 response headers to wait for the first body
     # event on small, fixed-length responses. Zero preserves immediate delivery.

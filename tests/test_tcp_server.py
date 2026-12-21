@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import socket
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 
 import anyio
 import h11
@@ -15,6 +16,7 @@ import wsproto.events
 from anycorn.app_wrappers import ASGIWrapper
 from anycorn.config import Config
 from anycorn.events import RawData
+from anycorn.protocol import ProtocolWrapper
 from anycorn.tcp_server import TCPServer
 from anycorn.worker_context import WorkerContext
 
@@ -195,3 +197,73 @@ async def test_read_timeout_during_partial_request() -> None:
         await client.send_all(b"GET /")
         with anyio.fail_after(5):
             assert await client.receive_some(1024) == b""
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("read_timeout", [None, 5])
+async def test_batched_upload(monkeypatch: pytest.MonkeyPatch, read_timeout: int | None) -> None:
+    """One read feeds bounded body events without reading ahead through a full queue."""
+    config = Config()
+    config.tcp_batch_reads = True
+    config.max_app_queue_size = 1
+    config.read_timeout = read_timeout
+    chunk = 64 * 1024
+    body = b"".join(bytes([i]) * chunk for i in range(5)) + b"tail"
+    headers = b"PUT / HTTP/1.1\r\nHost: anycorn\r\nContent-Length: %d\r\n\r\n" % len(body)
+    reads: list[int] = []
+    parts: list[bytes] = []
+    started = anyio.Event()
+    release = anyio.Event()
+    read = MemorySocketStream.receive
+
+    async def receive_bytes(stream: MemorySocketStream, max_bytes: int = chunk) -> bytes:
+        data = await read(stream, max_bytes)
+        reads.append(len(data))
+        return data
+
+    async def app(_scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable) -> None:
+        started.set()
+        await release.wait()
+        while True:
+            event = await receive()
+            assert event["type"] == "http.request"
+            parts.append(event["body"])
+            if not event["more_body"]:
+                break
+        await send({"type": "http.response.start", "status": 204, "headers": []})
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    monkeypatch.setattr(MemorySocketStream, "receive", receive_bytes)
+    with anyio.fail_after(5):
+        async with serve_in_memory(app, config) as client:
+            await client.send_all(headers + body)
+            await started.wait()
+            await anyio.wait_all_tasks_blocked()
+            assert reads == [4 * chunk]
+            release.set()
+            assert (await client.receive_some()).startswith(b"HTTP/1.1 204 ")
+    assert max(map(len, parts)) <= chunk
+    assert b"".join(parts) == body
+
+
+@pytest.mark.anyio
+async def test_cancel_between_buffered_pieces() -> None:
+    """A cancellation raised by the first dispatch stops delivery of the buffered suffix."""
+    config = Config()
+    config.tcp_batch_reads = True
+    client, stream = memory_socket_stream_pair()
+    server = TCPServer(ASGIWrapper(sanity_framework), config, WorkerContext(None), {}, stream)
+    delivered: list[bytes] = []
+
+    async def handle(event: RawData) -> None:
+        delivered.append(event.data)
+        scope.cancel()
+
+    server.protocol = Mock(spec=ProtocolWrapper, handle=handle)
+    async with client, stream:
+        prefix = b"a" * (64 * 1024)
+        await client.send_all(prefix + b"suffix")
+        with anyio.CancelScope() as scope:
+            await server._read_data()
+        assert scope.cancelled_caught
+    assert delivered == [prefix]

@@ -29,6 +29,9 @@ if TYPE_CHECKING:
     from .worker_context import WorkerContext
 
 MAX_RECV = 2**16
+# A selector transport can already have 256 KiB buffered. Limit work before
+# the next socket checkpoint even when the application keeps up.
+MAX_BATCH_RECV = 4 * MAX_RECV
 
 # os.sendfile is only used over TCP: it is unsupported over a UNIX domain socket on macOS,
 # and kTLS (the TLS send path) is TCP-only, so a UNIX-socket connection reads and sends
@@ -181,13 +184,14 @@ class TCPServer:
                 await self.stream.send(chunk)
 
     async def _read_data(self) -> None:
+        read_size = MAX_BATCH_RECV if self.config.tcp_batch_reads else MAX_RECV
         while True:
             try:
                 if self.config.read_timeout:
                     with anyio.fail_after(self.config.read_timeout):
-                        data = await self.stream.receive(MAX_RECV)
+                        data = await self.stream.receive(read_size)
                 else:
-                    data = await self.stream.receive(MAX_RECV)
+                    data = await self.stream.receive(read_size)
             except (  # noqa: PERF203
                 anyio.ClosedResourceError,
                 anyio.BrokenResourceError,
@@ -197,10 +201,20 @@ class TCPServer:
             ):
                 break
             else:
-                await self.protocol.handle(RawData(data))
+                if len(data) <= MAX_RECV:
+                    await self.protocol.handle(RawData(data))
+                else:
+                    await self._handle_batch(data)
                 if data == b"":
                     break
         await self.protocol.handle(Closed())
+
+    async def _handle_batch(self, data: bytes) -> None:
+        """Keep protocol input and queue entries bounded, even on a large read."""
+        for start in range(0, len(data), MAX_RECV):
+            if start:
+                await anyio.lowlevel.checkpoint_if_cancelled()
+            await self.protocol.handle(RawData(data[start : start + MAX_RECV]))
 
     async def _close(self) -> None:
         with contextlib.suppress(
