@@ -35,7 +35,11 @@ Leave the setting at zero if clients rely on receiving headers before the applic
 
 For streaming uploads, compare `Config.tcp_batch_reads` with both settings under mixed load.
 The default (`False`) requests up to 64 KiB per TCP read.
-Enabling it requests up to 256 KiB without waiting to fill the buffer.
+Enabling it starts at 64 KiB and requests up to 256 KiB after receiving at least one full chunk.
+It never waits for the buffer to fill.
+A read under 64 KiB returns the next request to 64 KiB.
+Within a larger read the server yields before the next piece once dispatch has taken 100 µs, then reduces the next read to 64 KiB.
+This is a scheduling target checked between pieces, not a deadline on a single dispatch.
 The server still delivers at most 64 KiB to the protocol at a time, checks for cancellation between pieces and waits on a full application queue.
 Up to 192 KiB of additional input can be held per connection while a piece is blocked.
 The read timeout covers each socket receive, as before.

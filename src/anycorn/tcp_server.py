@@ -6,6 +6,7 @@ import contextlib
 from math import inf
 from socket import AF_INET, AF_INET6
 from ssl import SSLZeroReturnError
+from time import monotonic_ns
 from typing import TYPE_CHECKING
 
 import anyio
@@ -32,6 +33,9 @@ MAX_RECV = 2**16
 # A selector transport can already have 256 KiB buffered. Limit work before
 # the next socket checkpoint even when the application keeps up.
 MAX_BATCH_RECV = 4 * MAX_RECV
+# Give peers a turn when processing buffered input is costly. A dispatch can
+# itself block or exceed this budget, so it is not a cancellation deadline.
+BATCH_BUDGET_NS = 100_000
 
 # os.sendfile is only used over TCP: it is unsupported over a UNIX domain socket on macOS,
 # and kTLS (the TLS send path) is TCP-only, so a UNIX-socket connection reads and sends
@@ -184,7 +188,7 @@ class TCPServer:
                 await self.stream.send(chunk)
 
     async def _read_data(self) -> None:
-        read_size = MAX_BATCH_RECV if self.config.tcp_batch_reads else MAX_RECV
+        read_size = MAX_RECV
         while True:
             try:
                 if self.config.read_timeout:
@@ -201,20 +205,34 @@ class TCPServer:
             ):
                 break
             else:
-                if len(data) <= MAX_RECV:
-                    await self.protocol.handle(RawData(data))
+                if self.config.tcp_batch_reads and len(data) >= MAX_RECV:
+                    read_size = await self._handle_batch(data)
                 else:
-                    await self._handle_batch(data)
+                    read_size = MAX_RECV
+                    await self.protocol.handle(RawData(data))
                 if data == b"":
                     break
         await self.protocol.handle(Closed())
 
-    async def _handle_batch(self, data: bytes) -> None:
-        """Keep protocol input and queue entries bounded, even on a large read."""
+    async def _handle_batch(self, data: bytes) -> int:
+        """Grow after a full chunk and back off when dispatch takes a whole turn."""
+        if len(data) == MAX_RECV:
+            await self.protocol.handle(RawData(data))
+            await anyio.lowlevel.checkpoint_if_cancelled()
+            return MAX_BATCH_RECV
+
+        read_size = MAX_BATCH_RECV
+        started = monotonic_ns()
         for start in range(0, len(data), MAX_RECV):
             if start:
-                await anyio.lowlevel.checkpoint_if_cancelled()
+                if monotonic_ns() - started >= BATCH_BUDGET_NS:
+                    read_size = MAX_RECV
+                    await anyio.lowlevel.checkpoint()
+                    started = monotonic_ns()
+                else:
+                    await anyio.lowlevel.checkpoint_if_cancelled()
             await self.protocol.handle(RawData(data[start : start + MAX_RECV]))
+        return read_size
 
     async def _close(self) -> None:
         with contextlib.suppress(

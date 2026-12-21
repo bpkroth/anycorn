@@ -202,7 +202,7 @@ async def test_read_timeout_during_partial_request() -> None:
 @pytest.mark.anyio
 @pytest.mark.parametrize("read_timeout", [None, 5])
 async def test_batched_upload(monkeypatch: pytest.MonkeyPatch, read_timeout: int | None) -> None:
-    """One read feeds bounded body events without reading ahead through a full queue."""
+    """The reader ramps up to bounded body events without reading ahead through a full queue."""
     config = Config()
     config.tcp_batch_reads = True
     config.max_app_queue_size = 1
@@ -239,7 +239,7 @@ async def test_batched_upload(monkeypatch: pytest.MonkeyPatch, read_timeout: int
             await client.send_all(headers + body)
             await started.wait()
             await anyio.wait_all_tasks_blocked()
-            assert reads == [4 * chunk]
+            assert reads == [chunk, 4 * chunk]
             release.set()
             assert (await client.receive_some()).startswith(b"HTTP/1.1 204 ")
     assert max(map(len, parts)) <= chunk
@@ -247,8 +247,9 @@ async def test_batched_upload(monkeypatch: pytest.MonkeyPatch, read_timeout: int
 
 
 @pytest.mark.anyio
-async def test_cancel_between_buffered_pieces() -> None:
-    """A cancellation raised by the first dispatch stops delivery of the buffered suffix."""
+@pytest.mark.parametrize("cancel_at", [1, 2])
+async def test_cancel_between_buffered_pieces(cancel_at: int) -> None:
+    """Cancellation stops delivery both before and inside a larger read."""
     config = Config()
     config.tcp_batch_reads = True
     client, stream = memory_socket_stream_pair()
@@ -257,13 +258,46 @@ async def test_cancel_between_buffered_pieces() -> None:
 
     async def handle(event: RawData) -> None:
         delivered.append(event.data)
-        scope.cancel()
+        if len(delivered) == cancel_at:
+            scope.cancel()
 
     server.protocol = Mock(spec=ProtocolWrapper, handle=handle)
     async with client, stream:
         prefix = b"a" * (64 * 1024)
-        await client.send_all(prefix + b"suffix")
+        await client.send_all(prefix * 2 + b"suffix")
         with anyio.CancelScope() as scope:
             await server._read_data()
         assert scope.cancelled_caught
-    assert delivered == [prefix]
+    assert delivered == [prefix] * cancel_at
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("slow", [False, True])
+async def test_batch_backoff(monkeypatch: pytest.MonkeyPatch, *, slow: bool) -> None:
+    """Costly dispatch shrinks the next read, and a short read ends either burst."""
+    config = Config()
+    config.tcp_batch_reads = True
+    client, stream = memory_socket_stream_pair()
+    server = TCPServer(ASGIWrapper(sanity_framework), config, WorkerContext(None), {}, stream)
+    chunk = 64 * 1024
+    sizes: list[int] = []
+    clock = 0
+    read = MemorySocketStream.receive
+
+    async def receive_bytes(stream: MemorySocketStream, max_bytes: int) -> bytes:
+        sizes.append(max_bytes)
+        return await read(stream, max_bytes)
+
+    async def handle(_event: RawData) -> None:
+        nonlocal clock
+        if slow:
+            clock += 1_000_000
+
+    monkeypatch.setattr("anycorn.tcp_server.monotonic_ns", lambda: clock)
+    monkeypatch.setattr(MemorySocketStream, "receive", receive_bytes)
+    server.protocol = Mock(spec=ProtocolWrapper, handle=handle)
+    async with client, stream:
+        await client.send_all(b"x" * (5 * chunk) + b"tail")
+        await client.send_eof()
+        await server._read_data()
+    assert sizes == [chunk, 4 * chunk, chunk if slow else 4 * chunk, chunk]
