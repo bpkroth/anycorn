@@ -28,6 +28,9 @@ else:
     from typing_extensions import Self
 
 
+# A one-chunk request is queued as a body followed by an end marker.
+_INLINE_EVENTS = 2
+
 _Channels = tuple[
     anyio.streams.memory.MemoryObjectSendStream[ASGIReceiveEvent],
     anyio.streams.memory.MemoryObjectReceiveStream[ASGIReceiveEvent],
@@ -35,29 +38,28 @@ _Channels = tuple[
 
 
 class _AppQueue:
-    """Keep the first buffered event inline until a producer or consumer needs a stream.
+    """Keep a short request inline until a producer or consumer needs a stream.
 
-    A request with no body is often queued before its app starts. The first
-    receive can consume that event without a stream, and no task has waited
-    yet. Once either side might wait, AnyIO owns all subsequent delivery.
+    Once either side might wait, AnyIO owns all subsequent delivery.
+    The inline queue also bounds the cost of switching to a stream.
     """
 
     def __init__(self, capacity: int) -> None:
         self._capacity = capacity
         self._closed = False
-        self._pending: ASGIReceiveEvent | None = None
+        self._pending: list[ASGIReceiveEvent] = []
         self._streams: _Channels | None = None
         # Zero capacity requires a rendezvous even for the first event.
         if not isinstance(capacity, int) or capacity <= 0:
             self._channels()
 
     def _channels(self) -> _Channels:
-        """Switch once, transferring the pending event inside the configured bound."""
+        """Switch once, transferring pending events inside the configured bound."""
         if self._streams is None:
             self._streams = anyio.create_memory_object_stream[ASGIReceiveEvent](self._capacity)
-            if self._pending is not None:
-                self._streams[0].send_nowait(self._pending)
-                self._pending = None
+            for message in self._pending:
+                self._streams[0].send_nowait(message)
+            self._pending.clear()
         return self._streams
 
     async def put(self, message: ASGIReceiveEvent) -> None:
@@ -65,8 +67,12 @@ class _AppQueue:
         await anyio.lowlevel.checkpoint_if_cancelled()
         if self._closed:
             return
-        if self._streams is None and self._pending is None:
-            self._pending = message
+        if (
+            self._streams is None
+            and len(self._pending) < self._capacity
+            and len(self._pending) < _INLINE_EVENTS
+        ):
+            self._pending.append(message)
             return
         sender, _ = self._channels()
         with suppress(anyio.BrokenResourceError, anyio.ClosedResourceError):
@@ -79,9 +85,8 @@ class _AppQueue:
         """Starlette polls for a buffered disconnect from an already cancelled scope."""
         if self._closed:
             raise anyio.ClosedResourceError
-        if self._pending is not None:
-            message, self._pending = self._pending, None
-            return message
+        if self._pending:
+            return self._pending.pop(0)
         _, receiver = self._channels()
         try:
             return receiver.receive_nowait()
@@ -91,7 +96,7 @@ class _AppQueue:
     def close(self) -> None:
         """Release any blocked sender when the app exits."""
         self._closed = True
-        self._pending = None
+        self._pending.clear()
         if self._streams is not None:
             sender, receiver = self._streams
             receiver.close()
