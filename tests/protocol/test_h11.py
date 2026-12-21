@@ -9,7 +9,6 @@ import anyio
 import h11
 import pytest
 
-import anycorn.protocol.h11
 from anycorn.config import Config
 from anycorn.events import Closed, RawData, SendFile, Updated
 from anycorn.protocol.events import (
@@ -50,9 +49,8 @@ async def _handle_then_set(protocol: H11Protocol, data: bytes, done: anyio.Event
 
 @pytest.fixture(name="protocol")
 async def _protocol(monkeypatch: MonkeyPatch) -> H11Protocol:
-    MockHTTPStream = Mock()  # noqa: N806
-    MockHTTPStream.return_value = AsyncMock(spec=HTTPStream)
-    monkeypatch.setattr(anycorn.protocol.h11, "HTTPStream", MockHTTPStream)
+    # Response coalescing distinguishes HTTP streams from WebSocket streams by type.
+    monkeypatch.setattr(HTTPStream, "handle", AsyncMock())
     context = Mock()
     context.event_class.return_value = AsyncMock(spec=IOEvent)
     context.mark_request = AsyncMock()
@@ -149,6 +147,8 @@ async def test_protocol_zerocopysend_chunked_wraps_with_framing(protocol: H11Pro
 
 @pytest.mark.anyio
 async def test_protocol_send_body(protocol: H11Protocol) -> None:
+    """With coalescing disabled, headers and body are separate writes."""
+    protocol.config.h11_coalesce_max_bytes = 0
     await protocol.handle(
         RawData(data=b"GET / HTTP/1.1\r\nHost: anycorn\r\nConnection: close\r\n\r\n")
     )
@@ -385,12 +385,10 @@ async def test_protocol_handle_continue_request(protocol: H11Protocol) -> None:
 
 
 @pytest.mark.anyio
-async def test_protocol_handle_max_incomplete(monkeypatch: MonkeyPatch) -> None:
+async def test_protocol_handle_max_incomplete() -> None:
+    """Reject an oversized incomplete header before opening a stream."""
     config = Config()
     config.h11_max_incomplete_size = 5
-    MockHTTPStream = AsyncMock()  # noqa: N806
-    MockHTTPStream.return_value = AsyncMock(spec=HTTPStream)
-    monkeypatch.setattr(anycorn.protocol.h11, "HTTPStream", MockHTTPStream)
     context = Mock()
     context.event_class.return_value = AsyncMock(spec=IOEvent)
     protocol = H11Protocol(
@@ -609,5 +607,6 @@ async def test_h2c_upgrade_with_body_stays_http1(protocol: H11Protocol) -> None:
             )
         )
     )
-    assert isinstance(protocol.stream, AsyncMock)
+    assert isinstance(protocol.stream, HTTPStream)
+    assert isinstance(protocol.stream.handle, AsyncMock)
     protocol.stream.handle.assert_awaited_with(Body(stream_id=1, data=b"ab"))
