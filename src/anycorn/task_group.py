@@ -79,7 +79,12 @@ class _AppQueue:
             try:
                 sender.send_nowait(message)
             except anyio.WouldBlock:
-                await sender.send(message)
+                if message["type"] == "http.disconnect":
+                    # The app can be finishing its response in this very task.
+                    # It cannot drain the queue until that send returns.
+                    sender.close()
+                else:
+                    await sender.send(message)
 
     async def receive(self) -> ASGIReceiveEvent:
         """Starlette polls for a buffered disconnect from an already cancelled scope."""
@@ -90,6 +95,8 @@ class _AppQueue:
         _, receiver = self._channels()
         try:
             return receiver.receive_nowait()
+        except anyio.EndOfStream:
+            return {"type": "http.disconnect"}
         except anyio.WouldBlock:
             return await receiver.receive()
 

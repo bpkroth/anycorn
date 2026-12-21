@@ -301,3 +301,26 @@ async def test_batch_backoff(monkeypatch: pytest.MonkeyPatch, *, slow: bool) -> 
         await client.send_eof()
         await server._read_data()
     assert sizes == [chunk, 4 * chunk, chunk if slow else 4 * chunk, chunk]
+
+
+@pytest.mark.anyio
+async def test_early_response_with_full_queue() -> None:
+    """An unread end marker cannot block the response that frees its queue."""
+    config = Config()
+    config.max_app_queue_size = 1
+    finished = anyio.Event()
+
+    async def app(_scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable) -> None:
+        await send({"type": "http.response.start", "status": 204, "headers": []})
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+        assert await receive() == {"type": "http.request", "body": b"", "more_body": False}
+        assert await receive() == {"type": "http.disconnect"}
+        finished.set()
+
+    async with serve_in_memory(app, config) as client:
+        with anyio.fail_after(3):
+            for _ in range(2):
+                finished = anyio.Event()
+                await client.send_all(b"GET / HTTP/1.1\r\nHost: anycorn\r\n\r\n")
+                assert (await client.receive_some()).startswith(b"HTTP/1.1 204 ")
+                await finished.wait()

@@ -41,15 +41,15 @@ async def test_app_queue_backpressure_and_cancellation(
     async def send(_message: ASGISendEvent | None) -> None:
         pass
 
-    async def disconnect() -> None:
-        await put({"type": "http.disconnect"})
+    async def finish_body() -> None:
+        await put({"type": "http.request", "body": b"", "more_body": False})
         sent.set()
 
     with anyio.fail_after(5):
         async with TaskGroup() as group:
             put = await group.spawn_app(ASGIWrapper(app), config, http_scope, send)
             requests: list[ASGIReceiveEvent] = [
-                {"type": "http.request", "body": bytes([i]), "more_body": i < capacity - 1}
+                {"type": "http.request", "body": bytes([i]), "more_body": True}
                 for i in range(capacity)
             ]
             for request in requests[:-1]:
@@ -60,13 +60,13 @@ async def test_app_queue_backpressure_and_cancellation(
             assert cancelled.cancelled_caught
 
             await put(requests[-1])
-            group.spawn(disconnect)
+            group.spawn(finish_body)
             await anyio.wait_all_tasks_blocked()
             assert not sent.is_set()
             release.set()
 
     assert sent.is_set()
-    assert received == [*requests, {"type": "http.disconnect"}]
+    assert received == [*requests, {"type": "http.request", "body": b"", "more_body": False}]
 
 
 @pytest.mark.anyio
