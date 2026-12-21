@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 import anyio
 import anyio.abc
 import anyio.from_thread
+import anyio.lowlevel
 import anyio.streams.memory
 import anyio.to_thread
 
@@ -42,12 +43,12 @@ def _receive_without_leading_checkpoint(
 
     async def receive() -> ASGIReceiveEvent:
         try:
-            return channel.receive_nowait()
-        except anyio.WouldBlock:
-            # channel.receive() checkpoints itself before waiting, so nothing extra is
-            # needed here - the point is only to skip that checkpoint when an event is
-            # already queued, which the receive_nowait above does.
-            return await channel.receive()
+            try:
+                return channel.receive_nowait()
+            except anyio.WouldBlock:
+                return await channel.receive()
+        except anyio.EndOfStream:
+            return {"type": "http.disconnect"}
 
     return receive
 
@@ -116,7 +117,13 @@ class TaskGroup:
         async def put(message: ASGIReceiveEvent) -> None:
             # The app has finished if the channel is closed, so it will read no more messages
             with suppress(anyio.BrokenResourceError, anyio.ClosedResourceError):
-                await app_send_channel.send(message)
+                if message["type"] == "http.disconnect":
+                    # The app may be sending its final response and cannot drain a
+                    # full queue until we return. End the stream behind queued events.
+                    await anyio.lowlevel.checkpoint()
+                    app_send_channel.close()
+                else:
+                    await app_send_channel.send(message)
 
         return put
 
